@@ -1,64 +1,102 @@
 #!/usr/bin/env python3
-"""Витягує графік відключень для групи офісу зі сторінки ДТЕК і пише dtek.json."""
+"""Витягує графік відключень для групи офісу і пише dtek.json.
+
+Джерело — відкритий JSON-API Yasno (ДТЕК Київські електромережі).
+Сайт dtek-kem.com.ua з грудня 2026 закритий Imperva Incapsula і для
+автоматичного читання недоступний, тож беремо ті самі дані звідси.
+"""
 import json
-import re
 import sys
 import time
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-URL = "https://www.dtek-kem.com.ua/ua/shutdowns"
+REGION = 25          # Київ
+DSO = 902            # ТОВ «ДТЕК КИЇВСЬКІ ЕЛЕКТРОМЕРЕЖІ»
+URL = ("https://app.yasno.ua/api/blackout-service/public/shutdowns"
+       "/regions/%d/dsos/%d/planned-outages" % (REGION, DSO))
 OFFICE = "27.1"
 GROUPS = ["27.1", "25.1", "29.1", "35.1"]
 OUT = "dtek.json"
 KYIV = timezone(timedelta(hours=2))
-ATTEMPTS = 3            # скільки разів пробувати, якщо ДТЕК віддав сторінку без графіка
+ATTEMPTS = 3            # скільки разів пробувати, якщо API не віддав графік
 PAUSE = 20              # секунд між спробами
 STALE_HOURS = 6         # після скількох годин без оновлення це вже справжня проблема
 
 HEADERS = {
-    "User-Agent": ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                   "AppleWebKit/537.36 (KHTML, like Gecko) "
-                   "Chrome/131.0.0.0 Safari/537.36"),
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "Accept-Language": "uk-UA,uk;q=0.9,en;q=0.8",
+    "User-Agent": "office-power/1.0 (+https://github.com/4evvCQ/office)",
+    "Accept": "application/json",
 }
 
 
-def grab_object(text, marker):
-    """Повертає JSON-об'єкт, що йде після marker, рахуючи дужки."""
-    i = text.index(marker) + len(marker)
-    while text[i] not in "{":
-        i += 1
-    depth, start, in_str, esc = 0, i, False, False
-    for j in range(i, len(text)):
-        c = text[j]
-        if in_str:
-            if esc:
-                esc = False
-            elif c == "\\":
-                esc = True
-            elif c == '"':
-                in_str = False
-            continue
-        if c == '"':
-            in_str = True
-        elif c == "{":
-            depth += 1
-        elif c == "}":
-            depth -= 1
-            if depth == 0:
-                return json.loads(text[start:j + 1])
-    raise ValueError("незбалансовані дужки після " + marker)
-
-
-def fetch_page():
+def fetch_api():
     req = urllib.request.Request(URL, headers=HEADERS)
-    return urllib.request.urlopen(req, timeout=40).read().decode("utf-8", "replace")
+    raw = urllib.request.urlopen(req, timeout=40).read().decode("utf-8", "replace")
+    return json.loads(raw)
+
+
+def hours_from_slots(slots):
+    """Слоти у хвилинах від початку доби -> {"1".."24": yes|no|first|second}.
+
+    yes — світло є, no — немає, first/second — немає першу/другу півгодини.
+    """
+    out = {}
+    for h in range(1, 25):
+        halves = []
+        for m in ((h - 1) * 60 + 15, (h - 1) * 60 + 45):
+            off = any(s["start"] <= m < s["end"] and s.get("type") != "NotPlanned"
+                      for s in slots)
+            halves.append(off)
+        first, second = halves
+        if first and second:
+            out[str(h)] = "no"
+        elif first:
+            out[str(h)] = "first"
+        elif second:
+            out[str(h)] = "second"
+        else:
+            out[str(h)] = "yes"
+    return out
+
+
+def build(payload):
+    """Розбирає відповідь API. Повертає dict або None, якщо графіка немає."""
+    if not isinstance(payload, dict):
+        return None
+
+    groups, day, updated = {}, None, None
+    for g in GROUPS:
+        today = (payload.get(g) or {}).get("today") or {}
+        slots = today.get("slots") or []
+        if not slots:
+            continue
+        groups[g] = hours_from_slots(slots)
+        if g == OFFICE:
+            day = today.get("date")
+            updated = (payload.get(g) or {}).get("updatedOn")
+
+    if OFFICE not in groups:
+        return None
+
+    stamp = None
+    if updated:
+        stamp = (datetime.fromisoformat(updated.replace("Z", "+00:00"))
+                 .astimezone(KYIV).strftime("%d.%m.%Y %H:%M"))
+
+    return {
+        "group": OFFICE,
+        "date": datetime.fromisoformat(day).astimezone(KYIV).strftime("%Y-%m-%d")
+                if day else None,
+        "schedule_updated": stamp,
+        "site_updated": updated,
+        "hours": groups[OFFICE],
+        "groups": groups,
+        "fetched": datetime.now(KYIV).isoformat(timespec="seconds"),
+    }
 
 
 def soft_fail(reason):
-    """ДТЕК тимчасово не віддає графік. Сваримось лише якщо дані вже протухли."""
+    """API тимчасово не віддає графік. Сваримось лише якщо дані вже протухли."""
     age = None
     try:
         with open(OUT, encoding="utf-8") as f:
@@ -79,45 +117,12 @@ def soft_fail(reason):
     return 0
 
 
-def build(page):
-    """Розбирає сторінку. Повертає dict або None, якщо графіка на ній немає."""
-    if "DisconSchedule.fact" not in page:
-        return None
-
-    fact = grab_object(page, "DisconSchedule.fact")
-    days = fact.get("data") or {}
-    if not days:
-        return None
-
-    day_ts = str(fact.get("today") or sorted(days)[0])
-    day = days.get(day_ts, {})
-
-    groups = {}
-    for g in GROUPS:
-        raw = day.get("GPV" + g)
-        if raw:
-            groups[g] = {str(h): raw.get(str(h), "yes") for h in range(1, 25)}
-    if OFFICE not in groups:
-        return None
-
-    m = re.search(r"DisconSchedule\.updateTimestamp\s*=\s*'([^']*)'", page)
-    return {
-        "group": OFFICE,
-        "date": datetime.fromtimestamp(int(day_ts), KYIV).strftime("%Y-%m-%d"),
-        "schedule_updated": fact.get("update"),
-        "site_updated": m.group(1) if m else None,
-        "hours": groups[OFFICE],
-        "groups": groups,
-        "fetched": datetime.now(KYIV).isoformat(timespec="seconds"),
-    }
-
-
 def main():
-    data, last = None, "сторінка без графіка"
+    data, last = None, "API без графіка"
     for attempt in range(1, ATTEMPTS + 1):
         try:
-            data = build(fetch_page())
-        except Exception as e:                      # мережа, таймаут, биті дужки
+            data = build(fetch_api())
+        except Exception as e:                      # мережа, таймаут, битий JSON
             last = "%s: %s" % (type(e).__name__, e)
             data = None
         if data:
@@ -128,7 +133,7 @@ def main():
             time.sleep(PAUSE)
 
     if not data:
-        return soft_fail("ДТЕК не віддав графік з %d спроб (%s)" % (ATTEMPTS, last))
+        return soft_fail("графік не отримано з %d спроб (%s)" % (ATTEMPTS, last))
 
     old = None
     try:
