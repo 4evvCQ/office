@@ -22,6 +22,7 @@ KYIV = timezone(timedelta(hours=2))
 ATTEMPTS = 3            # скільки разів пробувати, якщо API не віддав графік
 PAUSE = 20              # секунд між спробами
 STALE_HOURS = 6         # після скількох годин без оновлення це вже справжня проблема
+EMERGENCY = "EmergencyShutdowns"   # аварійні відключення: планових графіків немає
 
 HEADERS = {
     "User-Agent": "office-power/1.0 (+https://github.com/4evvCQ/office)",
@@ -60,22 +61,30 @@ def hours_from_slots(slots):
 
 
 def build(payload):
-    """Розбирає відповідь API. Повертає dict або None, якщо графіка немає."""
+    """Розбирає відповідь API.
+
+    Повертає dict або None, якщо API не віддав ані графіка, ані стану.
+    Коли ДТЕК переходить на аварійні відключення, слотів немає взагалі,
+    а статус дня — EmergencyShutdowns. Це не збій, а окремий стан:
+    записуємо його, бо старий графік у такі години вже не діє.
+    """
     if not isinstance(payload, dict):
         return None
 
-    groups, day, updated = {}, None, None
-    for g in GROUPS:
-        today = (payload.get(g) or {}).get("today") or {}
-        slots = today.get("slots") or []
-        if not slots:
-            continue
-        groups[g] = hours_from_slots(slots)
-        if g == OFFICE:
-            day = today.get("date")
-            updated = (payload.get(g) or {}).get("updatedOn")
+    office = payload.get(OFFICE) or {}
+    today_office = office.get("today") or {}
+    status = today_office.get("status")
+    day = today_office.get("date")
+    updated = office.get("updatedOn")
 
-    if OFFICE not in groups:
+    groups = {}
+    for g in GROUPS:
+        slots = ((payload.get(g) or {}).get("today") or {}).get("slots") or []
+        if slots:
+            groups[g] = hours_from_slots(slots)
+
+    emergency = OFFICE not in groups and status == EMERGENCY
+    if OFFICE not in groups and not emergency:
         return None
 
     stamp = None
@@ -87,9 +96,11 @@ def build(payload):
         "group": OFFICE,
         "date": datetime.fromisoformat(day).astimezone(KYIV).strftime("%Y-%m-%d")
                 if day else None,
+        "status": status,
+        "emergency": emergency,
         "schedule_updated": stamp,
         "site_updated": updated,
-        "hours": groups[OFFICE],
+        "hours": groups.get(OFFICE) or {},
         "groups": groups,
         "fetched": datetime.now(KYIV).isoformat(timespec="seconds"),
     }
