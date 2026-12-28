@@ -190,6 +190,16 @@ async function loadSchedule() {
     if (!r.ok) throw new Error("немає даних");
     const d = await r.json();
 
+    if (d.emergency || !d.hours || !Object.keys(d.hours).length) {
+      el.innerHTML = '<div class="sched">' +
+        '<div class="lbl" style="color:var(--red);font-size:13px">Група ' + d.group +
+          ' · аварійні відключення — графіків немає</div>' +
+        '<div class="note">Світло вимикають і вмикають без розкладу, ' +
+          'плануватись нема за чим. Стан на ' + (d.schedule_updated || "—") + '.</div>' +
+        '</div>';
+      return;
+    }
+
     const nowH = new Date().getHours() + 1;
     let strip = "", ticks = "";
     for (let h = 1; h <= 24; h++) {
