@@ -1,11 +1,11 @@
 {
  "group": "27.1",
- "date": "2026-12-29",
+ "date": "2026-12-30",
  "status": "EmergencyShutdowns",
  "emergency": true,
  "schedule_updated": "28.12.2026 08:46",
  "site_updated": "2026-12-28T06:46:23+00:00",
  "hours": {},
  "groups": {},
- "fetched": "2026-12-29T05:36:36+02:00"
+ "fetched": "2026-12-30T03:17:12+02:00"
 }
